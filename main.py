@@ -19,6 +19,8 @@ from typing import Optional, List, AsyncGenerator
 from astrbot.api.star import Star, register
 from astrbot.api.event import filter, AstrMessageEvent, MessageEventResult
 from astrbot.api.message_components import Plain, Image, Node, Nodes
+from astrbot.api.event import MessageChain
+from ._cooperation import is_command_message, split_text, event_tool_serialized
 from astrbot.api.all import Context, AstrBotConfig
 
 from .url_parser import ZhihuUrlParser
@@ -32,7 +34,7 @@ logger = logging.getLogger(__name__)
     name="astrbot_plugin_zhihu_article",
     author="VesperaZephyr",
     desc="自动读取知乎回答与专栏文章全部内容，保留数学公式，合并转发知乎原版高清长图与 Markdown 深度总结导读",
-    version="1.1.3",
+    version="1.2.0",
     repo="https://github.com/VesperaZephyr/astrbot_plugin_zhihu_article"
 )
 class ZhihuArticlePlugin(Star):
@@ -40,7 +42,7 @@ class ZhihuArticlePlugin(Star):
         super().__init__(context)
         self.config = config
         self._handling_ids = set()
-        logger.info("[ZhihuArticlePlugin] 知乎回答与专栏文章全文精读与公式总结插件 v1.1.3 已加载。")
+        logger.info("[ZhihuArticlePlugin] 知乎回答与专栏文章全文精读与公式总结插件 v1.2.0 已加载。")
 
     def _get_cookie(self) -> str:
         """获取知乎 Cookie（若未配置，尝试从其他知乎插件自动继承）"""
@@ -56,7 +58,7 @@ class ZhihuArticlePlugin(Star):
         for cp in candidate_paths:
             if os.path.exists(cp):
                 try:
-                    with open(cp, "r", encoding="utf-8") as f:
+                    with open(cp, "r", encoding="utf-8-sig") as f:
                         data = json.load(f)
                     c = data.get("zhihu_cookie") or data.get("cookies", {}).get("zhihu_cookies", "")
                     if c and str(c).strip():
@@ -96,26 +98,33 @@ class ZhihuArticlePlugin(Star):
             yield res
 
     @filter.llm_tool(name="read_zhihu_article")
-    async def tool_read_zhihu(self, event: AstrMessageEvent, url: str) -> AsyncGenerator[MessageEventResult, None]:
-        """读取知乎回答或专栏文章全部内容，保留数学公式，生成知乎原版高清长图和AI总结导读，并以合并转发消息发送。当用户发送知乎链接(zhihu.com)或要求读取、解析、总结知乎内容时调用此工具。
+    @event_tool_serialized('zhihu_article')
+    async def tool_read_zhihu(self, event: AstrMessageEvent, url: str = "") -> str:
+        """读取知乎回答或专栏文章，发送正文与导读，并返回明确的执行状态。
 
         Args:
-            url(string): 必填。知乎回答或专栏文章链接，例如 https://www.zhihu.com/question/123/answer/456 或 https://zhuanlan.zhihu.com/p/123
+            url(string): 知乎回答、问题或专栏文章的完整链接。
         """
-        parsed = ZhihuUrlParser.detect_zhihu_url(url or event.message_str)
+        if not self._is_group_allowed(event):
+            return "本群未允许使用知乎精读功能。"
+        parsed = ZhihuUrlParser.detect_zhihu_url(str(url or event.message_str or ""))
         if not parsed:
-            yield event.plain_result(f"抱歉，未能在提供的参数中识别到合法的知乎链接：{url}")
-            return
+            return "未识别到合法的知乎内容链接，请提供具体的知乎回答、问题或专栏链接。"
+        if '|'.join(map(str, parsed[:2])) in (event.get_extra('zhihu_article_delivered_ids') or ()):
+            return "知乎内容已在当前消息中发送，请不要重复读取。"
+        status = ''
+        async for result in self._process_zhihu(event, *parsed):
+            await event.send(MessageChain(result.chain))
+            status = ' '.join(c.text for c in result.chain if isinstance(c, Plain)) or status
+        if '|'.join(map(str, parsed[:2])) in (event.get_extra('zhihu_article_delivered_ids') or ()):
+            return '知乎内容已发送。\n' + str(event.get_extra('zhihu_article_tool_content') or '')
+        return status or "知乎内容未能发送成功，请检查链接或稍后重试。"
 
-        content_type, target_id, normalized_url = parsed
-        async for res in self._process_zhihu(event, content_type, target_id, normalized_url):
-            yield res
-
-    @filter.event_message_type(filter.EventMessageType.ALL)
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=60)
     async def auto_detect_zhihu(self, event: AstrMessageEvent):
         """自动检测群聊/私聊中的知乎链接"""
         raw_text = event.message_str or ""
-        if raw_text.strip().startswith("/"):
+        if is_command_message(event, raw_text) or getattr(event, "is_at_or_wake_command", False):
             return
 
         if not self.config.get("enable_auto_detect", True):
@@ -129,7 +138,7 @@ class ZhihuArticlePlugin(Star):
             return
 
         content_type, target_id, normalized_url = parsed
-        dedup_key = f"{content_type}_{target_id}"
+        dedup_key = (event.unified_msg_origin, content_type, target_id)
         if dedup_key in self._handling_ids:
             return
 
@@ -138,31 +147,14 @@ class ZhihuArticlePlugin(Star):
             logger.info(f"[ZhihuArticlePlugin] 自动检测到知乎链接: {normalized_url}")
             async for res in self._process_zhihu(event, content_type, target_id, normalized_url):
                 yield res
+            if event.get_extra('zhihu_article_delivered'):
+                event.stop_event()
         finally:
             self._handling_ids.discard(dedup_key)
 
     @staticmethod
     def _split_text_to_chunks(text: str, max_chars: int = 1800) -> List[str]:
-        paragraphs = text.split("\n\n")
-        chunks = []
-        current = []
-        current_len = 0
-
-        for p in paragraphs:
-            p_clean = p.strip()
-            if not p_clean:
-                continue
-            if current_len + len(p_clean) > max_chars and current:
-                chunks.append("\n\n".join(current))
-                current = [p_clean]
-                current_len = len(p_clean)
-            else:
-                current.append(p_clean)
-                current_len += len(p_clean)
-
-        if current:
-            chunks.append("\n\n".join(current))
-        return chunks or [text]
+        return split_text(text, max_chars)
 
     async def _process_zhihu(self, event: AstrMessageEvent, content_type: str, target_id: str, url: str):
         """核心业务逻辑：知乎数据拉取 -> 公式探测 -> AI深度总结 -> 原版极清截图 -> 合并转发"""
@@ -212,6 +204,7 @@ class ZhihuArticlePlugin(Star):
                 context=self.context,
                 content_data=content_data,
                 style=summary_style,
+                umo=event.unified_msg_origin,
             )
 
             bot_uin = str(event.get_self_id() or "10000")
@@ -255,13 +248,15 @@ class ZhihuArticlePlugin(Star):
 
                 # 节点 2：AI 总结
                 if formula_count > 0:
-                    summary_card_path = await ZhihuRenderer.render_markdown_summary_card(
+                    summary_card_path = await self._safe_summary_card(
                         summary_text=md_summary_text,
                         title=title,
                         author=author,
                         voteup=voteup,
                         formula_count=formula_count
                     )
+                    if not summary_card_path:
+                        forward_nodes.append(Node(content=[Plain(md_summary_text)], name="AI 导读（文字）", uin=bot_uin))
                     if summary_card_path and os.path.exists(summary_card_path):
                         forward_nodes.append(
                             Node(content=[Image.fromFileSystem(summary_card_path)], name=f"AI 深度总结导读 · {author}", uin=bot_uin)
@@ -280,7 +275,7 @@ class ZhihuArticlePlugin(Star):
                 # 后续节点：知乎原版极清长图（1:1 官方排版，公式零浮动，插图 100% 真实呈现）
                 # 若走浏览器通道已在同一会话中完成截图，则直接复用，避免二次导航
                 if not article_img_paths:
-                    article_img_paths = await ZhihuRenderer.render_direct_zhihu_page(
+                    article_img_paths = await self._safe_article_images(
                         url=source_url,
                         cookie_str=cookie_str,
                         max_slice_height=max_slice_h,
@@ -313,9 +308,32 @@ class ZhihuArticlePlugin(Star):
             # 发送合并转发
             if forward_nodes:
                 yield event.chain_result([Nodes(forward_nodes)])
+                event.set_extra('zhihu_article_delivered', True)
+                ids = set(event.get_extra('zhihu_article_delivered_ids') or ())
+                ids.add('|'.join(map(str, (content_type, target_id))))
+                event.set_extra('zhihu_article_delivered_ids', list(ids))
+                event.set_extra('zhihu_article_tool_content', f'标题：{title}\n实际导读：{md_summary_text[:6000]}')
             else:
                 yield event.plain_result("❌ 未能生成有效的合并转发节点内容。")
 
         except Exception as e:
             logger.error(f"[ZhihuArticlePlugin] 处理知乎内容异常: {e}", exc_info=True)
             yield event.plain_result(f"❌ 解析知乎内容时发生异常: {str(e)}")
+
+    async def _safe_summary_card(self, **kwargs):
+        try:
+            return await ZhihuRenderer.render_markdown_summary_card(**kwargs)
+        except Exception as exc:
+            logger.warning("Summary card failed; retaining text: %s", exc)
+            return ''
+
+    async def _safe_article_images(self, **kwargs):
+        try:
+            return await ZhihuRenderer.render_direct_zhihu_page(**kwargs)
+        except Exception as exc:
+            logger.warning("Article screenshot failed; retaining source text: %s", exc)
+            return []
+
+    async def terminate(self):
+        from .renderer import close_browser
+        await close_browser()

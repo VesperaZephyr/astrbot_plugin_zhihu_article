@@ -31,6 +31,9 @@ v1.1.1 关键修复：
 """
 
 import os
+import html
+from html import escape as escape_html
+from ._cooperation import render_job, close_resources
 import re
 import time
 import asyncio
@@ -98,8 +101,21 @@ def _restore_math_tokens(html: str, pieces: List[str]) -> str:
             normalized = "$$" + normalized[2:-2] + "$$"
         elif normalized.startswith(r"\(") and normalized.endswith(r"\)"):
             normalized = "$" + normalized[2:-2] + "$"
-        html = html.replace(f"<!--MATH_TOKEN_{i}-->", normalized)
+        html = html.replace(f"<!--MATH_TOKEN_{i}-->", escape_html(normalized))
     return html
+
+
+async def close_browser():
+    global _GLOBAL_BROWSER, _GLOBAL_PLAYWRIGHT
+    async with _BROWSER_LOCK:
+        browser, driver = _GLOBAL_BROWSER, _GLOBAL_PLAYWRIGHT
+        _GLOBAL_BROWSER = _GLOBAL_PLAYWRIGHT = None
+        await close_resources(browser)
+        if driver is not None:
+            try:
+                await asyncio.wait_for(driver.stop(), timeout=5)
+            except Exception:
+                pass
 
 
 async def get_browser() -> Browser:
@@ -1002,6 +1018,7 @@ class ZhihuRenderer:
     # ------------------------------------------------------------------
 
     @classmethod
+    @render_job(close_browser)
     async def extract_and_screenshot_via_browser(
         cls,
         url: str,
@@ -1072,10 +1089,10 @@ class ZhihuRenderer:
             logger.error(f"[ZhihuRenderer] 浏览器提取知乎内容失败: {e}", exc_info=True)
             return None, []
         finally:
-            await page.close()
-            await context.close()
+            await close_resources(page, context)
 
     @classmethod
+    @render_job(close_browser)
     async def render_direct_zhihu_page(
         cls,
         url: str,
@@ -1109,14 +1126,14 @@ class ZhihuRenderer:
             logger.error(f"[ZhihuRenderer] 知乎原网页截图失败: {e}", exc_info=True)
             return []
         finally:
-            await page.close()
-            await context.close()
+            await close_resources(page, context)
 
     # ------------------------------------------------------------------
     # AI 总结卡片
     # ------------------------------------------------------------------
 
     @classmethod
+    @render_job(close_browser)
     async def render_markdown_summary_card(
         cls,
         summary_text: str,
@@ -1130,6 +1147,8 @@ class ZhihuRenderer:
         彻底杜绝公式乱码与斜体误伤
         """
         cls._ensure_output_dir()
+        title = html.escape(str(title))
+        author = html.escape(str(author))
         browser = await get_browser()
 
         # 1. 保护全格式公式
@@ -1291,6 +1310,7 @@ class ZhihuRenderer:
                 try:
                     await page.wait_for_function("() => !!(window.MathJax && window.MathJax.Hub)", timeout=4000)
                     await page.evaluate("""() => new Promise((resolve) => {
+                        setTimeout(() => resolve(false), 8000);
                         MathJax.Hub.Queue(["Typeset", MathJax.Hub], () => resolve(true));
                     })""")
                     # 确认排版队列彻底排空后再截图，避免公式半渲染
@@ -1318,5 +1338,4 @@ class ZhihuRenderer:
             return img_path
 
         finally:
-            await page.close()
-            await context.close()
+            await close_resources(page, context)

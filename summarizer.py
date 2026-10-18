@@ -7,6 +7,8 @@
 """
 
 import uuid
+import asyncio
+from ._cooperation import resolve_provider_id
 import logging
 from typing import Dict, Any, Optional
 from astrbot.api.all import Context
@@ -66,6 +68,7 @@ class ZhihuSummarizer:
         context: Context,
         content_data: Dict[str, Any],
         style: str = "academic_math",
+        umo: Optional[str] = None,
     ) -> str:
         title = content_data.get("title", "")
         author = content_data.get("author", "")
@@ -81,10 +84,14 @@ class ZhihuSummarizer:
             system_prompt = GENERAL_PROMPT
             hint = "该内容为普通图文内容，无数学公式，请以通俗、准确、贴合原意的风格总结。"
 
+        if style == 'concise':
+            system_prompt += '\n请简洁地列出三至五个要点，不要扩写。'
+        elif style == 'detailed':
+            system_prompt += '\n请详细解释提供片段的论点、证据与局限，不要补写未提供的内容。'
         max_chars = 4000
         truncated_text = full_text[:max_chars]
         if len(full_text) > max_chars:
-            truncated_text += "\n\n(注：篇幅较长，已截取核心论述进行深度总结...)"
+            truncated_text += "\n\n(当前仅根据正文前 4000 字符生成导读，不代表全文结论。)"
 
         user_prompt = f"""知乎标题：《{title}》
 作者/答主：{author} (赞同数: {voteup})
@@ -97,18 +104,12 @@ class ZhihuSummarizer:
 请按照提示要求输出结构化精读总结报告。"""
 
         try:
-            provider = context.get_using_provider()
-            if not provider:
-                logger.error("[ZhihuSummarizer] 未找到可用的 LLM Provider")
-                return cls._fallback_summary(content_data)
-
-            fresh_session_id = f"zh_{uuid.uuid4().hex[:8]}"
-
-            response = await provider.text_chat(
+            provider_id = await resolve_provider_id(context, umo=umo)
+            response = await asyncio.wait_for(context.llm_generate(
+                chat_provider_id=provider_id,
                 prompt=user_prompt,
                 system_prompt=system_prompt,
-                session_id=fresh_session_id,
-            )
+            ), timeout=60)
 
             response_text = ""
             if hasattr(response, "completion_text"):
@@ -116,9 +117,9 @@ class ZhihuSummarizer:
             elif isinstance(response, str):
                 response_text = response
             else:
-                response_text = str(response)
+                response_text = ""
 
-            res = response_text.strip()
+            res = str(response_text or "").strip()
             if res.startswith("```markdown"):
                 res = res[len("```markdown"):].strip()
             elif res.startswith("```"):
@@ -126,7 +127,7 @@ class ZhihuSummarizer:
             if res.endswith("```"):
                 res = res[:-3].strip()
 
-            return res
+            return res or cls._fallback_summary(content_data)
 
         except Exception as e:
             logger.warning(f"[ZhihuSummarizer] LLM 总结异常，使用兜底处理: {e}")
@@ -134,19 +135,5 @@ class ZhihuSummarizer:
 
     @classmethod
     def _fallback_summary(cls, content_data: Dict[str, Any]) -> str:
-        title = content_data.get("title", "知乎内容")
-        author = content_data.get("author", "知友")
-        voteup = content_data.get("voteup_count", 0)
-        formula_count = content_data.get("formula_count", 0)
-
-        math_part = f"\n\n### 📐 数理推导与核心模型\n包含约 {formula_count} 个数学公式，原版高清排版已在后续消息展示。" if formula_count > 0 else ""
-
-        return f"""### 🎯 核心观点
-《{title}》由答主/作者 **{author}** 发布（获得 {voteup} 赞同），围绕该话题提出了深度见解。
-
-### 📌 核心论点与关键脉络
-1. 观点明确，逻辑严密。
-2. 完整内容已在后续合并转发消息中展示。{math_part}
-
-### 💡 AI 导读点评
-已自动整理完成，适合收藏与精读。"""
+        title = str(content_data.get('title') or '文章')
+        return f"《{title}》的 AI 导读暂时不可用。已保留实际抓取到的原文；以下内容不包含未经模型生成的评价或结论。"
