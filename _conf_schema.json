@@ -42,7 +42,7 @@
     "default": 25,
     "min": 5,
     "max": 90,
-    "hint": "等待知乎正文中的图片解码与数学公式(MathJax/KaTeX)排版完成的最长时间。长文或公式极多时可调大；超时后会按当前状态继续截图并在日志中告警"
+    "hint": "等待知乎正文中的图片解码与数学公式(MathJax/KaTeX)排版完成的最长时间"
   },
   "content_width": {
     "description": "长图正文宽度(像素)",
@@ -50,7 +50,7 @@
     "default": 760,
     "min": 600,
     "max": 1000,
-    "hint": "截图舞台的宽度。插件只截取被克隆进干净舞台的正文区域，不含顶栏、侧栏、广告与评论区，此值即最终长图的视觉宽度"
+    "hint": "截图舞台的宽度"
   },
   "content_padding": {
     "description": "长图正文留白(像素)",
@@ -58,7 +58,7 @@
     "default": 26,
     "min": 0,
     "max": 60,
-    "hint": "干净舞台四周的白色内边距。数值越小，长图边角留白越少、正文占比越高"
+    "hint": "干净舞台四周的白色内边距"
   },
   "access_mode": {
     "description": "群聊访问控制模式",
@@ -75,5 +75,69 @@
     "type": "string",
     "default": "",
     "hint": "黑名单或白名单的群号列表，用英文逗号分隔，如：123456,789012"
+  },
+  "feed_watch_users": {
+    "description": "动态转发：答主白名单",
+    "type": "string",
+    "default": "",
+    "hint": "填写答主主页链接或 url_token，多个用逗号分隔。"
+  },
+  "feed_push_targets": {
+    "description": "动态转发：推送目标",
+    "type": "string",
+    "default": "",
+    "hint": "填写目标会话，例如 平台ID:GroupMessage:群号 或 平台ID:FriendMessage:好友QQ号，多个用逗号分隔。"
+  },
+  "feed_poll_interval_minutes": {
+    "description": "动态转发：轮询间隔(分钟)",
+    "type": "int",
+    "default": 10,
+    "min": 1,
+    "max": 240,
+    "hint": "每隔多少分钟检查一次白名单答主的新内容；间隔太短容易触发知乎限流"
+  },
+  "feed_scan_limit": {
+    "description": "动态转发：每个答主扫描条数",
+    "type": "int",
+    "default": 5,
+    "min": 1,
+    "max": 10,
+    "hint": "每次拉取该答主最近多少条回答与文章用于比对"
+  },
+  "feed_max_per_user": {
+    "description": "动态转发：每轮每答主最多推送",
+    "type": "int",
+    "default": 2,
+    "min": 1,
+    "max": 10,
+    "hint": "防止某个答主一次发很多条刷屏"
+  },
+  "feed_max_per_poll": {
+    "description": "动态转发：每轮全局最多推送",
+    "type": "int",
+    "default": 5,
+    "min": 1,
+    "max": 20,
+    "hint": "整轮所有答主加起来的上限"
+  },
+  "feed_push_history_on_start": {
+    "description": "动态转发：首次运行补发历史",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时首次运行只建立基线、不回填历史，避免上线瞬间刷屏"
+  },
+  "feed_send_screenshot": {
+    "description": "动态转发：发送截图",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后每条动态先发一张内容截图再附链接；关闭则只发文字卡片。截图每条约 20~30 秒"
+  },
+  "feed_image_max_height": {
+    "description": "动态转发：截图高度上限(像素)",
+    "type": "int",
+    "default": 4000,
+    "min": 1000,
+    "max": 12000,
+    "hint": "截图只发第一张，高度越大越完整但渲染越慢。默认 4000 像素约覆盖正文开头几屏"
   }
 }

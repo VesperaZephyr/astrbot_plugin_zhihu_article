@@ -352,6 +352,22 @@ _JS_IS_ERROR_PAGE = r"""() => {
     return { isError: !!hit || !!errEl, marker: hit, bodyLen: t.trim().length };
 }"""
 
+# 检测知乎登录墙：Cookie 失效时知乎直接渲染登录页，正文只剩登录/协议文案
+_JS_IS_LOGIN_WALL = r"""() => {
+    const t = (document.body ? document.body.innerText : "") || "";
+    const markers = ["扫码登录", "手机验证后自动登录", "账号密码登录", "未注册手机验证后自动登录"];
+    let hit = "";
+    for (const m of markers) { if (t.indexOf(m) >= 0) { hit = m; break; } }
+    const qr = document.querySelector(".signQr-container, .signQr-form, .Qrcode-img, .Qrcode-qrcode");
+    const path = (location.pathname || "");
+    const onSignin = path.indexOf("/signin") === 0 || path.indexOf("/login") === 0;
+    const len = t.trim().length;
+    return {
+        isLoginWall: onSignin || (!!qr && len < 1500) || (!!hit && len < 800),
+        marker: hit, path: path, bodyLen: len, qrEl: !!qr,
+    };
+}"""
+
 # 在问题页中定位指定回答，并锁定为截图目标
 _JS_FOCUS_ANSWER = r"""(aid) => {
     const anchors = document.querySelectorAll('a[href*="/answer/' + aid + '"]');
@@ -685,6 +701,19 @@ class ZhihuRenderer:
         if not info:
             return False
         return bool(info.get("isError"))
+
+    @classmethod
+    async def _is_login_wall(cls, page) -> bool:
+        """判断当前是否被知乎重定向到登录页（Cookie 失效时的表现）"""
+        info = await cls._safe_evaluate(page, _JS_IS_LOGIN_WALL, default=None)
+        if not info:
+            return False
+        if info.get("isLoginWall"):
+            logger.warning(
+                f"[ZhihuRenderer] 登录墙命中: path={info.get('path')} "
+                f"bodyLen={info.get('bodyLen')} marker={info.get('marker')} qr={info.get('qrEl')}"
+            )
+        return bool(info.get("isLoginWall"))
 
     @classmethod
     async def _fallback_to_question_page(cls, page, url: str) -> bool:
@@ -1046,6 +1075,9 @@ class ZhihuRenderer:
         try:
             logger.info(f"[ZhihuRenderer] 浏览器渲染提取知乎内容: {url}")
             await cls._prepare_page(page, url)
+            if await cls._is_login_wall(page):
+                logger.warning(f"[ZhihuRenderer] 知乎返回登录页（Cookie 失效/已登出），放弃提取: {page.url}")
+                return None, []
             # 文本提取只需 DOM 收敛，无需等待图片与公式，保持响应速度
             await cls._wait_dom_stable(page, timeout_s=6.0)
 
@@ -1114,6 +1146,9 @@ class ZhihuRenderer:
         try:
             logger.info(f"[ZhihuRenderer] 导航知乎原网页截图: {url}")
             await cls._prepare_page(page, url)
+            if await cls._is_login_wall(page):
+                logger.warning(f"[ZhihuRenderer] 知乎返回登录页（Cookie 失效/已登出），放弃截图: {page.url}")
+                return []
             return await cls._capture_clean_stage(
                 page=page,
                 url=url,

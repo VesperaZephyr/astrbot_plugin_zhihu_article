@@ -27,6 +27,7 @@ from .url_parser import ZhihuUrlParser
 from .fetcher import ZhihuFetcher
 from .summarizer import ZhihuSummarizer
 from .renderer import ZhihuRenderer
+from .feed import ZhihuFeedPoller
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ logger = logging.getLogger(__name__)
     name="astrbot_plugin_zhihu_article",
     author="VesperaZephyr",
     desc="自动读取知乎回答与专栏文章全部内容，保留数学公式，合并转发知乎原版高清长图与 Markdown 深度总结导读",
-    version="1.2.0",
+    version="1.5.0",
     repo="https://github.com/VesperaZephyr/astrbot_plugin_zhihu_article"
 )
 class ZhihuArticlePlugin(Star):
@@ -42,7 +43,8 @@ class ZhihuArticlePlugin(Star):
         super().__init__(context)
         self.config = config
         self._handling_ids = set()
-        logger.info("[ZhihuArticlePlugin] 知乎回答与专栏文章全文精读与公式总结插件 v1.2.0 已加载。")
+        self._feed = ZhihuFeedPoller(self)
+        logger.info("[ZhihuArticlePlugin] 知乎回答与专栏文章全文精读与公式总结插件 v1.5.0 已加载。")
 
     def _get_cookie(self) -> str:
         """获取知乎 Cookie（若未配置，尝试从其他知乎插件自动继承）"""
@@ -81,6 +83,18 @@ class ZhihuArticlePlugin(Star):
         else:
             return str(group_id) not in groups
 
+    @filter.command("知乎分段")
+    async def read_section(self, event: AstrMessageEvent, number: str = "", url: str = ""):
+        """按正文字符位置选读一段，每段最多 4000 字符。"""
+        if not self._is_group_allowed(event):
+            return
+        if not number.isdecimal() or len(number)>5 or not int(number) or not url:
+            yield event.plain_result("用法 /知乎分段 2 文章链接")
+            return
+        event.set_extra("zhihu_article_section", int(number))
+        async for result in self.cmd_zhihu(event, url):
+            yield result
+
     @filter.command("zh", alias={"知乎", "zhihu", "读知乎", "知乎总结"})
     async def cmd_zhihu(self, event: AstrMessageEvent, url: str = ""):
         """读取知乎回答或文章全部内容，保留数学公式并以合并转发形式输出"""
@@ -95,7 +109,37 @@ class ZhihuArticlePlugin(Star):
 
         content_type, target_id, normalized_url = parsed
         async for res in self._process_zhihu(event, content_type, target_id, normalized_url):
-            yield res
+            await self._deliver(event, res.chain)
+
+    @filter.command("知乎状态", alias={"zhstatus"})
+    async def cmd_feed_status(self, event: AstrMessageEvent):
+        """管理员查询订阅抓取、发送与积压状态。"""
+        if event.is_admin() and self._is_group_allowed(event):
+            yield event.plain_result(await self._feed.status_text())
+
+    @filter.command("zhdt", alias={"知乎动态", "看动态"})
+    async def cmd_zhihu_feed(self, event: AstrMessageEvent, count: str = ""):
+        """立刻拉取白名单答主最近的动态并发送，用于手动查看或验证转发链路"""
+        if not self._is_group_allowed(event):
+            return
+        try:
+            limit = max(1, min(10, int(str(count).strip() or "3")))
+        except ValueError:
+            limit = 3
+        await self._deliver(event, [Plain("🔍 正在拉取白名单答主的最近动态…")])
+        try:
+            payloads = await self._feed.latest_payloads(limit)
+        except Exception as exc:
+            logger.error(f"[ZhihuArticlePlugin] 拉取动态失败: {exc}", exc_info=True)
+            await self._deliver(event, [Plain("❌ 拉取动态失败，请检查网络或 Cookie。")])
+            return
+        if not payloads:
+            await self._deliver(event, [Plain("没有取到动态，请检查订阅名单和登录状态。管理员可用 /知乎状态 查看后台轮询情况。")])
+            return
+        for paths, text in payloads:
+            chain = [Image.fromFileSystem(p) for p in paths]
+            chain.append(Plain(text))
+            await self._deliver(event, chain)
 
     @filter.llm_tool(name="read_zhihu_article")
     @event_tool_serialized('zhihu_article')
@@ -114,17 +158,36 @@ class ZhihuArticlePlugin(Star):
             return "知乎内容已在当前消息中发送，请不要重复读取。"
         status = ''
         async for result in self._process_zhihu(event, *parsed):
-            await event.send(MessageChain(result.chain))
+            ok, degraded = await self._deliver(event, result.chain)
+            if degraded:
+                status = '知乎内容已读取，合并转发被拒绝，已降级为普通消息发送。'
             status = ' '.join(c.text for c in result.chain if isinstance(c, Plain)) or status
+            if not ok:
+                return "知乎内容已读取，但发送到群失败（NapCat retcode=1200），请稍后重试。"
         if '|'.join(map(str, parsed[:2])) in (event.get_extra('zhihu_article_delivered_ids') or ()):
             return '知乎内容已发送。\n' + str(event.get_extra('zhihu_article_tool_content') or '')
         return status or "知乎内容未能发送成功，请检查链接或稍后重试。"
+
+    @filter.on_llm_request()
+    async def nudge_zhihu_tool(self, event: AstrMessageEvent, req) -> None:
+        """消息里含知乎链接时，要求模型必须调用读取工具，不得凭失败记忆判定打不开。"""
+        text = str(getattr(event, "message_str", "") or "")
+        if "zhihu.com" not in text:
+            return
+        if event.get_extra('zhihu_article_delivered'):
+            return
+        req.system_prompt = (req.system_prompt or "") + (
+            "\n\n[工具要求] 本条消息包含知乎链接。你必须调用 read_zhihu_article 工具读取该链接后再回答，"
+            "不得以「之前打不开」为由拒绝调用，也不要声称已经尝试过多个工具。"
+            "若工具返回失败，照实说明失败原因（例如登录失效、发送失败）。"
+        )
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=60)
     async def auto_detect_zhihu(self, event: AstrMessageEvent):
         """自动检测群聊/私聊中的知乎链接"""
         raw_text = event.message_str or ""
-        if is_command_message(event, raw_text) or getattr(event, "is_at_or_wake_command", False):
+        # 只放行真正的指令；@机器人 + 链接是用户最常用的用法，必须处理
+        if is_command_message(event, raw_text):
             return
 
         if not self.config.get("enable_auto_detect", True):
@@ -145,9 +208,11 @@ class ZhihuArticlePlugin(Star):
         self._handling_ids.add(dedup_key)
         try:
             logger.info(f"[ZhihuArticlePlugin] 自动检测到知乎链接: {normalized_url}")
+            delivered = False
             async for res in self._process_zhihu(event, content_type, target_id, normalized_url):
-                yield res
-            if event.get_extra('zhihu_article_delivered'):
+                ok, _ = await self._deliver(event, res.chain)
+                delivered = delivered or ok
+            if delivered and event.get_extra('zhihu_article_delivered'):
                 event.stop_event()
         finally:
             self._handling_ids.discard(dedup_key)
@@ -197,6 +262,20 @@ class ZhihuArticlePlugin(Star):
             image_count = content_data.get("image_count", 0)
             full_text = content_data.get("full_text", "")
             source_url = content_data.get("source_url", url)
+
+            section = event.get_extra("zhihu_article_section")
+            if section:
+                count = (len(full_text) + 3999) // 4000
+                if section > count:
+                    yield event.plain_result(f"可提取正文共 {count} 段，没有第 {section} 段。")
+                    return
+                start = (section - 1) * 4000
+                excerpt = full_text[start:start+4000]
+                summary = await ZhihuSummarizer.generate_markdown_summary(
+                    context=self.context, content_data={**content_data, "full_text": excerpt},
+                    style="detailed", umo=event.unified_msg_origin)
+                yield event.plain_result(f"《{title}》第 {section}/{count} 段（字符 {start+1}–{start+len(excerpt)}）\n{summary}")
+                return
 
             # 2. 生成 AI 深度总结
             summary_style = self.config.get("summary_style", "academic_math")
@@ -334,6 +413,61 @@ class ZhihuArticlePlugin(Star):
             logger.warning("Article screenshot failed; retaining source text: %s", exc)
             return []
 
+    async def _deliver(self, event, chain):
+        """发送一条消息链；合并转发被 NapCat 拒收（retcode=1200）时重试一次，仍失败则拆成普通消息。"""
+        try:
+            await event.send(MessageChain(chain))
+            return True, False
+        except Exception as exc:
+            logger.warning(f"[ZhihuArticlePlugin] 消息发送失败，重试一次: {exc}")
+        await asyncio.sleep(1.5)
+        try:
+            await event.send(MessageChain(chain))
+            return True, False
+        except Exception as exc:
+            logger.warning(f"[ZhihuArticlePlugin] 合并转发重试仍失败，降级为普通消息: {exc}")
+        try:
+            sent = await self._deliver_plain(event, chain)
+            return sent, True
+        except Exception as exc:
+            logger.error(f"[ZhihuArticlePlugin] 降级发送也失败: {exc}", exc_info=True)
+            return False, True
+
+    async def _deliver_plain(self, event, chain) -> bool:
+        """把合并转发的内容拆成普通文本/图片消息逐条发送。"""
+        sent = 0
+        for comp in chain:
+            nodes = getattr(comp, "nodes", None) if isinstance(comp, Nodes) else None
+            if nodes:
+                for node in nodes:
+                    for item in node.content:
+                        sent += await self._deliver_plain_item(event, item)
+            elif not isinstance(comp, Nodes):
+                sent += await self._deliver_plain_item(event, comp)
+        return sent > 0
+
+    async def _deliver_plain_item(self, event, item) -> int:
+        if isinstance(item, Plain):
+            for chunk in self._split_text_to_chunks(item.text, max_chars=1500):
+                await event.send(MessageChain([Plain(chunk)]))
+                await asyncio.sleep(0.8)
+            return 1
+        if isinstance(item, Image):
+            await event.send(MessageChain([item]))
+            await asyncio.sleep(0.8)
+            return 1
+        return 0
+
+    async def initialize(self):
+        try:
+            self._feed.start()
+        except Exception as exc:
+            logger.error(f"[ZhihuArticlePlugin] 动态轮询启动失败: {exc}", exc_info=True)
+
     async def terminate(self):
+        try:
+            await self._feed.stop()
+        except Exception:
+            pass
         from .renderer import close_browser
         await close_browser()

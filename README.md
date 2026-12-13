@@ -3,7 +3,7 @@
 <div align="center">
 
 ![AstrBot](https://img.shields.io/badge/AstrBot-Plugin-blue.svg)
-![Version](https://img.shields.io/badge/Version-1.1.3-green.svg)
+![Version](https://img.shields.io/badge/Version-1.5.0-green.svg)
 ![License](https://img.shields.io/badge/License-MIT-orange.svg)
 ![Author](https://img.shields.io/badge/Author-VesperaZephyr-purple.svg)
 
@@ -13,6 +13,19 @@
 </div>
 
 ---
+
+## v1.5.0 分段导读
+
+想看文章后半部分时，发送 `/知乎分段 2 文章链接`。把最后一项换成原文链接。
+
+默认导读最多使用正文前 4000 个字符。第 2 段对应第 4001 至 8000 个字符，以此类推。每次只为指定片段生成导读，回复会标出字符范围和总段数。段号按提取出的正文计算，可能在段落或公式中间断开。每次请求都会重新抓取原文。
+
+### 答主动态
+
+在插件设置的 `feed_watch_users` 填写答主主页或 url_token，在 `feed_push_targets` 填写目标会话。首次轮询默认只记录已有内容。后续按目标记录投递结果，未成功发送的动态保留在队列中。可通过 `feed_send_screenshot` 选择是否附图。
+
+- `/知乎动态 3` 手动查看最近动态。
+- `/知乎状态` 供管理员查看轮询及积压情况。遇到认证失败时，插件会延长轮询间隔，请检查知乎登录状态和 Cookie。
 
 ## 🏗️ 双通道抓取架构
 

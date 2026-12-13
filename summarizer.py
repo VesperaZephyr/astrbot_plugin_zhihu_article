@@ -127,7 +127,11 @@ class ZhihuSummarizer:
             if res.endswith("```"):
                 res = res[:-3].strip()
 
-            return res or cls._fallback_summary(content_data)
+            if not res:
+                return cls._fallback_summary(content_data)
+            if len(full_text) > max_chars:
+                return f"导读仅覆盖正文前 {max_chars} 字符（共 {len(full_text)} 字符），未读后文。可用 /知乎分段 2 文章链接 继续。\n\n{res}"
+            return res
 
         except Exception as e:
             logger.warning(f"[ZhihuSummarizer] LLM 总结异常，使用兜底处理: {e}")
@@ -136,4 +140,4 @@ class ZhihuSummarizer:
     @classmethod
     def _fallback_summary(cls, content_data: Dict[str, Any]) -> str:
         title = str(content_data.get('title') or '文章')
-        return f"《{title}》的 AI 导读暂时不可用。已保留实际抓取到的原文；以下内容不包含未经模型生成的评价或结论。"
+        return f"《{title}》的 AI 导读暂时不可用。请通过来源链接阅读原文。"
